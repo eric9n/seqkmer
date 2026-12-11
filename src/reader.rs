@@ -1,6 +1,6 @@
 use crate::seq::{Base, SeqFormat};
 use crate::utils::OptionPair;
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Result, Seek};
@@ -23,7 +23,8 @@ use std::path::Path;
 pub fn dyn_reader<P: AsRef<Path>>(path: P) -> Result<Box<dyn Read + Send>> {
     let mut file = open_file(path)?;
     if is_gzipped(&mut file)? {
-        let decoder = MultiGzDecoder::new(file);
+        let buffered = BufReader::with_capacity(256 * 1024, file);
+        let decoder = MultiGzDecoder::new(buffered);
         Ok(Box::new(decoder))
     } else {
         Ok(Box::new(file))
@@ -63,15 +64,19 @@ pub fn is_gzipped(file: &mut File) -> Result<bool> {
 /// let trimmed = trim_pair_info(id);
 /// assert_eq!(trimmed, "seq1");
 /// ```
+#[inline]
+pub fn trim_pair_info_str(id: &str) -> &str {
+    let bytes = id.as_bytes();
+    let sz = bytes.len();
+    if sz > 2 && bytes[sz - 2] == b'/' && (bytes[sz - 1] == b'1' || bytes[sz - 1] == b'2') {
+        return &id[0..sz - 2];
+    }
+    id
+}
+
+#[inline]
 pub fn trim_pair_info(id: &str) -> String {
-    let sz = id.len();
-    if sz <= 2 {
-        return id.to_string();
-    }
-    if id.ends_with("/1") || id.ends_with("/2") {
-        return id[0..sz - 2].to_string();
-    }
-    id.to_string()
+    trim_pair_info_str(id).to_string()
 }
 
 /// Opens a file and provides a more informative error message if the file is not found.
@@ -156,22 +161,142 @@ pub fn detect_file_format<P: AsRef<Path>>(path: P) -> io::Result<SeqFormat> {
 /// trim_end(&mut buffer);
 /// assert_eq!(buffer, b"ACGT");
 /// ```
+#[inline(always)]
 pub fn trim_end(buffer: &mut Vec<u8>) {
     while let Some(&b'\n' | &b'\r') = buffer.last() {
         buffer.pop();
     }
 }
 
+/// Reads a single line (up to and including `\n`) from `reader` into `out` using SIMD `memchr`,
+/// stripping trailing `\r` and `\n`. Returns total bytes consumed from `reader` (0 on EOF).
+#[inline]
+pub(crate) fn read_line_trimmed<R: Read>(
+    reader: &mut BufReader<R>,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(nl) = memchr::memchr(b'\n', available) {
+            let mut end = nl;
+            if end > 0 && available[end - 1] == b'\r' {
+                end -= 1;
+            }
+            out.extend_from_slice(&available[..end]);
+            let consumed = nl + 1;
+            reader.consume(consumed);
+            total += consumed;
+            break;
+        } else {
+            let len = available.len();
+            out.extend_from_slice(available);
+            reader.consume(len);
+            total += len;
+        }
+    }
+    if total > 0 {
+        trim_end(out);
+    }
+    Ok(total)
+}
+
+/// Skips a single line (up to and including `\n`) in `reader` without copying bytes.
+/// Returns total bytes consumed from `reader` (0 on EOF).
+#[inline]
+pub(crate) fn skip_line<R: Read>(reader: &mut BufReader<R>) -> Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(nl) = memchr::memchr(b'\n', available) {
+            let consumed = nl + 1;
+            reader.consume(consumed);
+            total += consumed;
+            break;
+        } else {
+            let len = available.len();
+            reader.consume(len);
+            total += len;
+        }
+    }
+    Ok(total)
+}
+
 pub const BUFSIZE: usize = 16 * 1024 * 1024;
+
+/// A record-aligned raw byte chunk produced by readers that support worker-side parallel parsing.
+pub enum RawChunk {
+    Fasta {
+        data: Vec<u8>,
+        file_index: usize,
+        start_reads_index: usize,
+    },
+    FastqSingle {
+        data: Vec<u8>,
+        file_index: usize,
+        start_reads_index: usize,
+        quality_score: i32,
+        interleaved: bool,
+    },
+    FastqPair {
+        data1: Vec<u8>,
+        data2: Vec<u8>,
+        file_index: usize,
+        start_reads_index: usize,
+        quality_score: i32,
+    },
+}
 
 /// A trait for reading sequences.
 pub trait Reader: Send {
     fn next(&mut self) -> Result<Option<Vec<Base<Vec<u8>>>>>;
+
+    /// Returns `true` if this reader supports raw-chunk reading for worker-side parallel parsing.
+    fn supports_raw_chunks(&self) -> bool {
+        false
+    }
+
+    /// Reads the next record-aligned raw byte chunk for parallel worker-side parsing.
+    fn next_raw_chunk(&mut self) -> Result<Option<RawChunk>> {
+        Ok(None)
+    }
+
+    /// Reads the next record-aligned raw byte chunk, reusing caller-provided backing buffers
+    /// to avoid repeated large allocations across threads.
+    fn next_raw_chunk_with_buf(
+        &mut self,
+        _buf1: Vec<u8>,
+        _buf2: Vec<u8>,
+    ) -> Result<Option<RawChunk>> {
+        self.next_raw_chunk()
+    }
 }
 
 impl Reader for Box<dyn Reader + Send> {
     fn next(&mut self) -> Result<Option<Vec<Base<Vec<u8>>>>> {
         (**self).next()
+    }
+
+    fn supports_raw_chunks(&self) -> bool {
+        (**self).supports_raw_chunks()
+    }
+
+    fn next_raw_chunk(&mut self) -> Result<Option<RawChunk>> {
+        (**self).next_raw_chunk()
+    }
+
+    fn next_raw_chunk_with_buf(
+        &mut self,
+        buf1: Vec<u8>,
+        buf2: Vec<u8>,
+    ) -> Result<Option<RawChunk>> {
+        (**self).next_raw_chunk_with_buf(buf1, buf2)
     }
 }
 
@@ -238,12 +363,14 @@ impl SpaceDist {
         }
     }
 
+    #[inline]
     fn fill_with_zeros(&mut self, gap: usize) {
         if gap > 0 {
             self.value.push(PosData::new(0, gap));
         }
     }
 
+    #[inline]
     pub fn add(&mut self, ext_code: u64, pos: usize) {
         if pos <= self.pos || pos > self.range.1 {
             return; // 早期返回，不做任何处理
@@ -288,6 +415,7 @@ impl fmt::Display for SpaceDist {
 }
 
 impl OptionPair<SpaceDist> {
+    #[inline]
     pub fn add(&mut self, ext_code: u64, pos: usize) {
         match self {
             OptionPair::Single(sd) => sd.add(ext_code, pos),

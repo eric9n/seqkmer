@@ -18,8 +18,9 @@ pub use feat::*;
 pub use mmscanner::{scan_sequence, Cursor, MinimizerData, MinimizerIterator, MinimizerWindow};
 pub use parallel::create_reader;
 pub use parallel::{
-    buffer_map_parallel, buffer_read_parallel, read_parallel, ParallelItem, ParallelResult,
+    buffer_map_parallel, buffer_read_parallel, read_parallel, read_parallel_ref, ParallelItem,
+    ParallelResult,
 };
 pub use reader::*;
-pub use seq::{Base, SeqFormat, SeqHeader};
+pub use seq::{Base, BaseRef, SeqFormat, SeqHeader, SeqHeaderRef};
 pub use utils::OptionPair;

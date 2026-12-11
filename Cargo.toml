@@ -1,6 +1,6 @@
 [package]
 name = "seqkmer"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 authors = ["eric9n@gmail.com"]
 description = "High-performance FASTA/FASTQ IO and minimizer-based k-mer analysis utilities for Rust bioinformatics pipelines."
@@ -12,10 +12,14 @@ keywords = ["bioinformatics", "sequence", "kmer", "dna", "genomics"]
 
 [dependencies]
 crossbeam-channel = "0.5"
-scoped_threadpool = "0.1.9"
-flate2 = "1.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memchr = "2"
 
 [features]
 default = ["dna"]
 dna = []
 protein = []
+
+[[bench]]
+name = "perf"
+harness = false

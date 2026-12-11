@@ -1,8 +1,115 @@
-use crate::reader::{dyn_reader, trim_end, trim_pair_info, Reader, BUFSIZE};
+use crate::reader::{dyn_reader, read_line_trimmed, skip_line, trim_pair_info, RawChunk, Reader, BUFSIZE};
 use crate::seq::{Base, SeqFormat, SeqHeader};
 use crate::utils::OptionPair;
 use std::io::{BufRead, BufReader, Read, Result};
 use std::path::Path;
+
+const FASTQ_RAW_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Reads complete FASTQ record groups (4 lines for single-end, 8 lines for interleaved)
+/// until at least `target_bytes` have been buffered or EOF is reached.
+fn read_fastq_raw_chunk_by_bytes<R: Read>(
+    reader: &mut BufReader<R>,
+    target_bytes: usize,
+    lines_per_unit: usize,
+    mut buf: Vec<u8>,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    buf.clear();
+    if buf.capacity() < target_bytes + 4096 {
+        buf.reserve(target_bytes + 4096 - buf.capacity());
+    }
+    let mut lines = 0usize;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            if !buf.ends_with(b"\n") {
+                buf.push(b'\n');
+                lines += 1;
+            }
+            let total_records = lines / 4;
+            if lines_per_unit == 8 && total_records % 2 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Truncated interleaved FASTQ: R1 found but R2 is missing.",
+                ));
+            }
+            let units = lines / lines_per_unit;
+            return if units == 0 {
+                Ok(None)
+            } else {
+                Ok(Some((buf, units)))
+            };
+        }
+
+        let mut cut = None;
+        for nl in memchr::memchr_iter(b'\n', avail) {
+            lines += 1;
+            if lines % lines_per_unit == 0 && buf.len() + nl + 1 >= target_bytes {
+                cut = Some(nl + 1);
+                break;
+            }
+        }
+
+        if let Some(n) = cut {
+            buf.extend_from_slice(&avail[..n]);
+            reader.consume(n);
+            return Ok(Some((buf, lines / lines_per_unit)));
+        } else {
+            let len = avail.len();
+            buf.extend_from_slice(avail);
+            reader.consume(len);
+        }
+    }
+}
+
+/// Reads up to `max_records` complete 4-line FASTQ records into a raw byte buffer.
+fn read_fastq_raw_records_up_to<R: Read>(
+    reader: &mut BufReader<R>,
+    max_records: usize,
+    mut buf: Vec<u8>,
+) -> Result<(Vec<u8>, usize)> {
+    let target_lines = max_records * 4;
+    buf.clear();
+    let desired = max_records * 340;
+    if buf.capacity() < desired {
+        buf.reserve(desired - buf.capacity());
+    }
+    let mut lines = 0usize;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if !buf.is_empty() && !buf.ends_with(b"\n") {
+                buf.push(b'\n');
+                lines += 1;
+            }
+            return Ok((buf, lines / 4));
+        }
+
+        let mut cut = None;
+        for nl in memchr::memchr_iter(b'\n', avail) {
+            lines += 1;
+            if lines == target_lines {
+                cut = Some(nl + 1);
+                break;
+            }
+        }
+
+        if let Some(n) = cut {
+            buf.extend_from_slice(&avail[..n]);
+            reader.consume(n);
+            return Ok((buf, max_records));
+        } else {
+            let len = avail.len();
+            buf.extend_from_slice(avail);
+            reader.consume(len);
+        }
+    }
+}
 
 
 /// 读取模式，用于判断是单端读取还是双端读取
@@ -16,10 +123,10 @@ enum SingleReadMode {
 struct QReader<R: Read + Send> {
     reader: BufReader<R>,
     quality_score: i32,
+    min_qual_byte: u8,
 
     header: Vec<u8>,
     seq: Vec<u8>,
-    plus: Vec<u8>,
     quals: Vec<u8>,
 }
 
@@ -29,51 +136,62 @@ where
 {
     pub fn with_capacity(reader: R, capacity: usize, quality_score: i32) -> Self {
         assert!(capacity >= 3);
+        let min_qual_byte = if quality_score > 0 {
+            (b'!' as i32 + quality_score).clamp(0, 255) as u8
+        } else {
+            0
+        };
         Self {
             reader: BufReader::with_capacity(capacity, reader),
-            header: Vec::new(),
-            seq: Vec::new(),
-            plus: Vec::new(),
+            header: Vec::with_capacity(128),
+            seq: Vec::with_capacity(256),
             quals: Vec::new(),
             quality_score,
+            min_qual_byte,
         }
     }
 
+    #[inline]
     pub fn read_next(&mut self) -> Result<Option<()>> {
         // 读取fastq文件header部分
         self.header.clear();
-        if self.reader.read_until(b'\n', &mut self.header)? == 0 {
+        if read_line_trimmed(&mut self.reader, &mut self.header)? == 0 {
             return Ok(None);
         }
         // 读取fastq文件seq部分
         self.seq.clear();
-        if self.reader.read_until(b'\n', &mut self.seq)? == 0 {
-            return Ok(None);
-        }
-        trim_end(&mut self.seq);
-
-        // 读取fastq文件+部分
-        self.plus.clear();
-        if self.reader.read_until(b'\n', &mut self.plus)? == 0 {
+        if read_line_trimmed(&mut self.reader, &mut self.seq)? == 0 {
             return Ok(None);
         }
 
-        // 读取fastq文件quals部分
-        self.quals.clear();
-        if self.reader.read_until(b'\n', &mut self.quals)? == 0 {
+        // 跳过fastq文件+部分（零拷贝）
+        if skip_line(&mut self.reader)? == 0 {
             return Ok(None);
         }
-        trim_end(&mut self.quals);
 
+        // 读取或跳过fastq文件quals部分
         if self.quality_score > 0 {
+            self.quals.clear();
+            if read_line_trimmed(&mut self.reader, &mut self.quals)? == 0 {
+                return Ok(None);
+            }
+            let min_q = self.min_qual_byte;
             for (base, &qscore) in self.seq.iter_mut().zip(self.quals.iter()) {
-                if (qscore as i32 - '!' as i32) < self.quality_score {
+                if qscore < min_q {
                     *base = b'x';
                 }
             }
+        } else if skip_line(&mut self.reader)? == 0 {
+            return Ok(None);
         }
 
         Ok(Some(()))
+    }
+
+    #[inline]
+    fn take_seq(&mut self) -> Vec<u8> {
+        let cap = self.seq.len();
+        std::mem::replace(&mut self.seq, Vec::with_capacity(cap))
     }
 }
 
@@ -107,8 +225,8 @@ pub struct FastqReader<R: Read + Send> {
 
     // 新增：用于 Single 模式的状态
     single_mode: SingleReadMode,
-    // 保留：用于“预读”的状态转换缓冲区
-    read_ahead_buffer: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>,
+    // 保留：用于“预读”的状态转换缓冲区 (header, seq)
+    read_ahead_buffer: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl<R> FastqReader<R>
@@ -130,7 +248,7 @@ where
     /// # }
     /// ```
     pub fn new(readers: OptionPair<R>, file_index: usize, quality_score: i32) -> Self {
-        Self::with_capacity(readers, file_index, BUFSIZE, quality_score, 30)
+        Self::with_capacity(readers, file_index, BUFSIZE, quality_score, 512)
     }
 
     /// Creates a new FastqReader with specified capacity and batch size.
@@ -239,16 +357,18 @@ where
     }
 
 
+    #[inline]
     fn create_seq_header(reader: &QReader<R>, file_index: usize, reads_index: usize) -> SeqHeader {
-        let seq_id = unsafe {
-            let s = std::str::from_utf8_unchecked(&reader.header[1..]);
-            let first_space_index = s
-                .find(|c: char| c.is_whitespace() || c == '\u{1}')
-                .unwrap_or(s.len());
-
-            // 直接从原始切片创建第一个单词的切片
-            &s[..first_space_index]
+        let slice = if reader.header.len() > 1 {
+            &reader.header[1..]
+        } else {
+            &[]
         };
+        let end = slice
+            .iter()
+            .position(|&b| b.is_ascii_whitespace() || b == 1)
+            .unwrap_or(slice.len());
+        let seq_id = unsafe { std::str::from_utf8_unchecked(&slice[..end]) };
         SeqHeader {
             file_index,
             reads_index,
@@ -375,8 +495,8 @@ where
                             return Ok(None); // 正常的文件结尾
                         }
                         self.reads_index += 1;
-                        let seq_header = Self::create_seq_header(&reader, self.file_index, self.reads_index);
-                        let r1_seq = reader.seq.to_owned();
+                        let seq_header = Self::create_seq_header(reader, self.file_index, self.reads_index);
+                        let r1_seq = reader.take_seq();
                         
                         // 读取 R2
                         if reader.read_next()?.is_none() {
@@ -386,7 +506,7 @@ where
                                 "Truncated interleaved FASTQ: R1 found but R2 is missing.",
                             ));
                         }
-                        let r2_seq = reader.seq.to_owned();
+                        let r2_seq = reader.take_seq();
 
                         Ok(Some(Base::new(
                             seq_header, // 使用 R1 的 header
@@ -419,10 +539,11 @@ where
                             return Ok(None);
                         }
                         self.reads_index += 1;
-                        let seq_header = Self::create_seq_header(&reader, self.file_index, self.reads_index);
+                        let seq_header = Self::create_seq_header(reader, self.file_index, self.reads_index);
+                        let seq = reader.take_seq();
                         Ok(Some(Base::new(
                             seq_header,
-                            OptionPair::Single(reader.seq.to_owned()),
+                            OptionPair::Single(seq),
                         )))
                     }
                     
@@ -470,9 +591,10 @@ where
                         if is_pair {
                             // --- 检测为 Interleaved ---
                             self.single_mode = SingleReadMode::Interleaved;
+                            let r2_seq = reader.take_seq();
                             Ok(Some(Base::new(
                                 seq_header,
-                                OptionPair::Pair(r1_seq_vec, reader.seq.to_owned()),
+                                OptionPair::Pair(r1_seq_vec, r2_seq),
                             )))
                         } else {
                             // --- 检测为 SingleEnd ---
@@ -481,9 +603,7 @@ where
                             // 必须将 R2 存入缓冲区！
                             self.read_ahead_buffer = Some((
                                 reader.header.to_owned(),
-                                reader.seq.to_owned(),
-                                reader.plus.to_owned(),
-                                reader.quals.to_owned()
+                                reader.take_seq(),
                             ));
                             
                             // 仅返回 R1
@@ -509,11 +629,13 @@ where
 
                 self.reads_index += 1;
                 let seq_header =
-                    Self::create_seq_header(&reader1, self.file_index, self.reads_index);
+                    Self::create_seq_header(reader1, self.file_index, self.reads_index);
+                let s1 = reader1.take_seq();
+                let s2 = reader2.take_seq();
                 
                 Ok(Some(Base::new(
                     seq_header,
-                    OptionPair::Pair(reader1.seq.to_owned(), reader2.seq.to_owned()),
+                    OptionPair::Pair(s1, s2),
                 )))
             }
         }
@@ -551,11 +673,159 @@ where
     R: Read + Send,
 {
     fn next(&mut self) -> Result<Option<Vec<Base<Vec<u8>>>>> {
-        let seqs: Vec<Base<Vec<u8>>> = (0..self.batch_size)
-            .filter_map(|_| self.read_next().transpose())
-            .collect::<Result<Vec<_>>>()?;
+        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+        let mut seqs = Vec::with_capacity(self.batch_size);
+        let mut total_bytes = 0usize;
 
-        Ok(Some(seqs).filter(|v| !v.is_empty()))
+        for _ in 0..self.batch_size {
+            match self.read_next()? {
+                Some(seq) => {
+                    total_bytes += match &seq.body {
+                        OptionPair::Single(s) => s.len(),
+                        OptionPair::Pair(s1, s2) => s1.len() + s2.len(),
+                    };
+                    seqs.push(seq);
+                    if total_bytes >= MAX_BATCH_BYTES {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        if seqs.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(seqs))
+        }
+    }
+
+    fn supports_raw_chunks(&self) -> bool {
+        self.read_ahead_buffer.is_none()
+    }
+
+    fn next_raw_chunk(&mut self) -> Result<Option<RawChunk>> {
+        self.next_raw_chunk_with_buf(Vec::new(), Vec::new())
+    }
+
+    fn next_raw_chunk_with_buf(
+        &mut self,
+        buf1: Vec<u8>,
+        buf2: Vec<u8>,
+    ) -> Result<Option<RawChunk>> {
+        match &mut self.inner {
+            OptionPair::Single(reader) => {
+                if matches!(self.single_mode, SingleReadMode::Unknown) {
+                    let (probe, n_rec) =
+                        read_fastq_raw_records_up_to(&mut reader.reader, 2, buf1)?;
+                    if n_rec == 0 {
+                        return Ok(None);
+                    }
+                    if n_rec == 1 {
+                        self.single_mode = SingleReadMode::SingleEnd;
+                        let start_reads_index = self.reads_index;
+                        self.reads_index += 1;
+                        return Ok(Some(RawChunk::FastqSingle {
+                            data: probe,
+                            file_index: self.file_index,
+                            start_reads_index,
+                            quality_score: reader.quality_score,
+                            interleaved: false,
+                        }));
+                    }
+
+                    // Extract the 1st and 5th lines (headers of R1 and R2) to detect mode
+                    let mut line_starts = [0usize; 6];
+                    let mut idx = 1usize;
+                    for nl in memchr::memchr_iter(b'\n', &probe) {
+                        if idx < line_starts.len() {
+                            line_starts[idx] = nl + 1;
+                            idx += 1;
+                        }
+                        if idx == line_starts.len() {
+                            break;
+                        }
+                    }
+                    let h1 = &probe[line_starts[0]..line_starts[1]];
+                    let h2 = &probe[line_starts[4]..line_starts[5]];
+                    let (r1_raw_id, r1_base_id, r1_num) = Self::get_ids_from_header(h1);
+                    let (r2_raw_id, r2_base_id, r2_num) = Self::get_ids_from_header(h2);
+                    let is_pair = r1_base_id == r2_base_id
+                        && match (r1_num, r2_num) {
+                            (Some(1), Some(2)) => true,
+                            _ => r1_raw_id.ends_with("/1") && r2_raw_id.ends_with("/2"),
+                        };
+
+                    let interleaved = is_pair;
+                    self.single_mode = if interleaved {
+                        SingleReadMode::Interleaved
+                    } else {
+                        SingleReadMode::SingleEnd
+                    };
+
+                    let start_reads_index = self.reads_index;
+                    self.reads_index += if interleaved { 1 } else { 2 };
+                    return Ok(Some(RawChunk::FastqSingle {
+                        data: probe,
+                        file_index: self.file_index,
+                        start_reads_index,
+                        quality_score: reader.quality_score,
+                        interleaved,
+                    }));
+                }
+
+                let interleaved = matches!(self.single_mode, SingleReadMode::Interleaved);
+                let lines_per_unit = if interleaved { 8 } else { 4 };
+                match read_fastq_raw_chunk_by_bytes(
+                    &mut reader.reader,
+                    FASTQ_RAW_CHUNK_BYTES,
+                    lines_per_unit,
+                    buf1,
+                )? {
+                    Some((data, count)) => {
+                        let start_reads_index = self.reads_index;
+                        self.reads_index += count;
+                        Ok(Some(RawChunk::FastqSingle {
+                            data,
+                            file_index: self.file_index,
+                            start_reads_index,
+                            quality_score: reader.quality_score,
+                            interleaved,
+                        }))
+                    }
+                    None => Ok(None),
+                }
+            }
+            OptionPair::Pair(reader1, reader2) => {
+                match read_fastq_raw_chunk_by_bytes(
+                    &mut reader1.reader,
+                    FASTQ_RAW_CHUNK_BYTES,
+                    4,
+                    buf1,
+                )? {
+                    Some((data1, count)) => {
+                        let (data2, count2) =
+                            read_fastq_raw_records_up_to(&mut reader2.reader, count, buf2)?;
+                        if count2 < count {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "R2 file is shorter than R1 file.",
+                            ));
+                        }
+                        let start_reads_index = self.reads_index;
+                        self.reads_index += count;
+                        Ok(Some(RawChunk::FastqPair {
+                            data1,
+                            data2,
+                            file_index: self.file_index,
+                            start_reads_index,
+                            quality_score: reader1.quality_score,
+                        }))
+                    }
+                    None => Ok(None),
+                }
+            }
+        }
     }
 }
 

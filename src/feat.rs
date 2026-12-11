@@ -17,20 +17,35 @@ pub mod constants {
 }
 
 #[cfg(feature = "dna")]
-#[inline]
+pub(crate) const DNA_LUT: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    table[b'A' as usize] = 0x00;
+    table[b'a' as usize] = 0x00;
+    table[b'C' as usize] = 0x01;
+    table[b'c' as usize] = 0x01;
+    table[b'G' as usize] = 0x02;
+    table[b'g' as usize] = 0x02;
+    table[b'T' as usize] = 0x03;
+    table[b't' as usize] = 0x03;
+    table[b'\n' as usize] = 0xFE;
+    table[b'\r' as usize] = 0xFE;
+    table
+};
+
+#[cfg(feature = "dna")]
+#[inline(always)]
 pub fn char_to_value(c: u8) -> Option<u64> {
-    match c {
-        b'A' | b'a' => Some(0x00),
-        b'C' | b'c' => Some(0x01),
-        b'G' | b'g' => Some(0x02),
-        b'T' | b't' => Some(0x03),
-        _ => None,
+    let v = DNA_LUT[c as usize];
+    if v < 4 {
+        Some(v as u64)
+    } else {
+        None
     }
 }
 
 #[cfg(feature = "protein")]
 #[inline]
-pub fn char_to_value(c: u8) -> Option<64> {
+pub fn char_to_value(c: u8) -> Option<u64> {
     match c {
         // stop codons/rare amino acids
         b'*' | b'U' | b'u' | b'O' | b'o' => Some(0x00),
@@ -132,6 +147,7 @@ const M2: u64 = 0xc4ceb9fe1a85ec53;
 /// let hash = fmix64(42);
 /// println!("Hash: {}", hash);
 /// ```
+#[inline(always)]
 pub fn fmix64(k: u64) -> u64 {
     let mut k = k;
     k ^= k >> 33;

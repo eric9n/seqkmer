@@ -46,6 +46,29 @@ pub struct SeqHeader {
     pub format: SeqFormat,
 }
 
+/// Zero-copy borrowed view of a sequence header, avoiding per-read `String` heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqHeaderRef<'a> {
+    pub id: &'a str,
+    pub file_index: usize,
+    pub reads_index: usize,
+    pub format: SeqFormat,
+}
+
+/// Zero-copy borrowed variant of `Base<T>` carrying a borrowed `SeqHeaderRef<'a>`.
+#[derive(Debug)]
+pub struct BaseRef<'a, T> {
+    pub header: SeqHeaderRef<'a>,
+    pub body: OptionPair<T>,
+}
+
+impl<'a, T> BaseRef<'a, T> {
+    #[inline]
+    pub fn new(header: SeqHeaderRef<'a>, body: OptionPair<T>) -> Self {
+        Self { header, body }
+    }
+}
+
 /// Represents a base structure containing a header and a body.
 ///
 /// # Examples

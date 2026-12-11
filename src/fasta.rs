@@ -1,30 +1,134 @@
-use crate::reader::{dyn_reader, trim_end, Reader, BUFSIZE};
+use crate::reader::{dyn_reader, read_line_trimmed, RawChunk, Reader, BUFSIZE};
 use crate::seq::{Base, SeqFormat, SeqHeader};
 use crate::utils::OptionPair;
 use std::io::{BufRead, BufReader, Read, Result};
 use std::path::Path;
 
 const SEQ_LIMIT: u64 = u64::pow(2, 32);
+const FASTA_RAW_CHUNK_BYTES: usize = 1024 * 1024;
 
+fn read_fasta_raw_chunk<R: Read>(
+    reader: &mut BufReader<R>,
+    target_bytes: usize,
+    mut buf: Vec<u8>,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    buf.clear();
+    if buf.capacity() < target_bytes + 4096 {
+        buf.reserve(target_bytes + 4096 - buf.capacity());
+    }
+    let mut records = 0usize;
+    let mut at_line_start = true;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+
+        let mut scan_from = 0usize;
+        let mut cut = None;
+
+        while scan_from < avail.len() {
+            if at_line_start {
+                // Skip leading ASCII whitespace on this line (spaces/tabs)
+                let mut p = scan_from;
+                while p < avail.len() && (avail[p] == b' ' || avail[p] == b'\t') {
+                    p += 1;
+                }
+                if p < avail.len() {
+                    if avail[p] == b'>' {
+                        if records > 0 && buf.len() + scan_from >= target_bytes {
+                            cut = Some(scan_from);
+                            break;
+                        }
+                        records += 1;
+                    }
+                    at_line_start = false;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(rel_nl) = memchr::memchr(b'\n', &avail[scan_from..]) {
+                scan_from += rel_nl + 1;
+                at_line_start = true;
+            } else {
+                break;
+            }
+        }
+
+        if let Some(n) = cut {
+            if n > 0 {
+                buf.extend_from_slice(&avail[..n]);
+                reader.consume(n);
+            }
+            break;
+        } else {
+            let len = avail.len();
+            buf.extend_from_slice(avail);
+            reader.consume(len);
+        }
+    }
+
+    if records == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((buf, records)))
+    }
+}
+
+#[inline(always)]
 fn first_non_whitespace(bytes: &[u8]) -> Option<usize> {
+    if let Some(&first) = bytes.first() {
+        if !first.is_ascii_whitespace() {
+            return Some(0);
+        }
+    }
     bytes.iter().position(|b| !b.is_ascii_whitespace())
 }
 
+#[inline(always)]
 fn is_comment(bytes: &[u8], start: usize) -> bool {
     matches!(bytes.get(start), Some(b';'))
 }
 
+#[inline(always)]
 fn append_seq_line(seq: &mut Vec<u8>, line: &[u8], start: usize) {
-    for &base in &line[start..] {
-        if !base.is_ascii_whitespace() {
-            seq.push(base);
+    let slice = &line[start..];
+    if !slice.iter().any(|b| b.is_ascii_whitespace()) {
+        seq.extend_from_slice(slice);
+    } else {
+        seq.reserve(slice.len());
+        for &base in slice {
+            if !base.is_ascii_whitespace() {
+                seq.push(base);
+            }
         }
     }
 }
 
+#[inline]
+pub(crate) fn extract_fasta_id_str(header: &[u8]) -> &str {
+    let slice = if header.first() == Some(&b'>') {
+        &header[1..]
+    } else {
+        header
+    };
+    let end = slice
+        .iter()
+        .position(|&b| b.is_ascii_whitespace() || b == 1)
+        .unwrap_or(slice.len());
+    unsafe { std::str::from_utf8_unchecked(&slice[..end]) }
+}
+
+#[inline]
+pub(crate) fn extract_fasta_id(header: &[u8]) -> String {
+    extract_fasta_id_str(header).to_owned()
+}
+
 fn read_next_record<R: Read>(
     reader: &mut BufReader<R>,
-    pending_header: &mut Option<Vec<u8>>,
+    pending_header: &mut Vec<u8>,
     header: &mut Vec<u8>,
     seq: &mut Vec<u8>,
     line_buf: &mut Vec<u8>,
@@ -32,16 +136,15 @@ fn read_next_record<R: Read>(
     header.clear();
     seq.clear();
 
-    if let Some(next_header) = pending_header.take() {
-        header.extend_from_slice(&next_header);
+    if !pending_header.is_empty() {
+        std::mem::swap(header, pending_header);
     } else {
         loop {
             line_buf.clear();
-            let bytes_read = reader.read_until(b'\n', line_buf)?;
+            let bytes_read = read_line_trimmed(reader, line_buf)?;
             if bytes_read == 0 {
                 return Ok(None);
             }
-            trim_end(line_buf);
             let Some(start) = first_non_whitespace(line_buf) else {
                 continue;
             };
@@ -49,7 +152,11 @@ fn read_next_record<R: Read>(
                 continue;
             }
             if line_buf[start] == b'>' {
-                header.extend_from_slice(&line_buf[start..]);
+                if start == 0 {
+                    std::mem::swap(header, line_buf);
+                } else {
+                    header.extend_from_slice(&line_buf[start..]);
+                }
                 break;
             }
         }
@@ -59,11 +166,10 @@ fn read_next_record<R: Read>(
 
     loop {
         line_buf.clear();
-        let bytes_read = reader.read_until(b'\n', line_buf)?;
+        let bytes_read = read_line_trimmed(reader, line_buf)?;
         if bytes_read == 0 {
             break;
         }
-        trim_end(line_buf);
         let Some(start) = first_non_whitespace(line_buf) else {
             continue;
         };
@@ -71,7 +177,12 @@ fn read_next_record<R: Read>(
             continue;
         }
         if line_buf[start] == b'>' {
-            pending_header.replace(line_buf[start..].to_vec());
+            pending_header.clear();
+            if start == 0 {
+                std::mem::swap(pending_header, line_buf);
+            } else {
+                pending_header.extend_from_slice(&line_buf[start..]);
+            }
             break;
         }
         append_seq_line(seq, line_buf, start);
@@ -112,7 +223,7 @@ where
     header: Vec<u8>,
     seq: Vec<u8>,
     line_buf: Vec<u8>,
-    pending_header: Option<Vec<u8>>,
+    pending_header: Vec<u8>,
 
     // 批量读取
     batch_size: usize,
@@ -163,7 +274,7 @@ where
             header: Vec::new(),
             seq: Vec::new(),
             line_buf: Vec::new(),
-            pending_header: None,
+            pending_header: Vec::new(),
             batch_size,
         }
     }
@@ -191,32 +302,19 @@ where
             return Ok(None);
         }
 
-        let seq_id = unsafe {
-            let slice = if self.header.starts_with(b">") {
-                &self.header[1..]
-            } else {
-                &self.header[..]
-            };
-
-            let s = std::str::from_utf8_unchecked(slice);
-            let first_space_index = s
-                .find(|c: char| c.is_whitespace() || c == '\u{1}')
-                .unwrap_or(s.len());
-
-            // 直接从原始切片创建第一个单词的切片
-            &s[..first_space_index]
-        };
+        let seq_id = extract_fasta_id(&self.header);
         self.reads_index += 1;
 
         let seq_header = SeqHeader {
             file_index: self.file_index,
             reads_index: self.reads_index,
             format: SeqFormat::Fasta,
-            id: seq_id.to_owned(),
+            id: seq_id,
         };
+        let owned_seq = std::mem::replace(&mut self.seq, Vec::with_capacity(seq_len.min(1024 * 1024)));
         Ok(Some((
             seq_len,
-            Base::new(seq_header, OptionPair::Single(self.seq.to_owned())),
+            Base::new(seq_header, OptionPair::Single(owned_seq)),
         )))
     }
 }
@@ -245,7 +343,7 @@ impl FastaReader<Box<dyn Read + Send>> {
 
 impl<R: Read + Send> Reader for FastaReader<R> {
     fn next(&mut self) -> Result<Option<Vec<Base<Vec<u8>>>>> {
-        let mut seqs = Vec::new();
+        let mut seqs = Vec::with_capacity(self.batch_size);
         let mut total_bytes = 0;
         let max_bytes = 10 * 1024 * 1024;
 
@@ -262,6 +360,33 @@ impl<R: Read + Send> Reader for FastaReader<R> {
         }
 
         Ok(if seqs.is_empty() { None } else { Some(seqs) })
+    }
+
+    fn supports_raw_chunks(&self) -> bool {
+        self.pending_header.is_empty()
+    }
+
+    fn next_raw_chunk(&mut self) -> Result<Option<RawChunk>> {
+        self.next_raw_chunk_with_buf(Vec::new(), Vec::new())
+    }
+
+    fn next_raw_chunk_with_buf(
+        &mut self,
+        buf1: Vec<u8>,
+        _buf2: Vec<u8>,
+    ) -> Result<Option<RawChunk>> {
+        match read_fasta_raw_chunk(&mut self.reader, FASTA_RAW_CHUNK_BYTES, buf1)? {
+            Some((data, count)) => {
+                let start_reads_index = self.reads_index;
+                self.reads_index += count;
+                Ok(Some(RawChunk::Fasta {
+                    data,
+                    file_index: self.file_index,
+                    start_reads_index,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -296,7 +421,7 @@ where
     header: Vec<u8>,
     seq: Vec<u8>,
     line_buf: Vec<u8>,
-    pending_header: Option<Vec<u8>>,
+    pending_header: Vec<u8>,
     line_num: usize,
 
     // 批量读取
@@ -348,7 +473,7 @@ where
             header: Vec::new(),
             seq: Vec::new(),
             line_buf: Vec::new(),
-            pending_header: None,
+            pending_header: Vec::new(),
             line_num: 0,
             batch_size,
         }
@@ -380,37 +505,19 @@ where
             return Ok(None);
         }
 
-        let seq_id = unsafe {
-            let slice = if self.header.starts_with(b">") {
-                &self.header[1..]
-            } else {
-                &self.header[..]
-            };
-
-            let s = std::str::from_utf8_unchecked(slice);
-            let first_space_index = s
-                .find(|c: char| c.is_whitespace() || c == '\u{1}')
-                .unwrap_or(s.len());
-            // let first_space_index = s
-            //     .as_bytes()
-            //     .iter()
-            //     .position(|&c| c == b' ')
-            //     .unwrap_or(s.len());
-
-            // 直接从原始切片创建第一个单词的切片
-            &s[..first_space_index]
-        };
+        let seq_id = extract_fasta_id(&self.header);
         self.reads_index += 1;
 
         let seq_header = SeqHeader {
             file_index: self.file_index,
             reads_index: self.reads_index,
             format: SeqFormat::Fasta,
-            id: seq_id.to_owned(),
+            id: seq_id,
         };
+        let owned_seq = std::mem::replace(&mut self.seq, Vec::with_capacity(seq_len.min(1024 * 1024)));
         Ok(Some(Base::new(
             seq_header,
-            OptionPair::Single(self.seq.to_owned()),
+            OptionPair::Single(owned_seq),
         )))
     }
 }
@@ -439,7 +546,7 @@ impl BufferFastaReader<Box<dyn Read + Send>> {
 
 impl<R: Read + Send> Reader for BufferFastaReader<R> {
     fn next(&mut self) -> Result<Option<Vec<Base<Vec<u8>>>>> {
-        let mut seqs = Vec::new();
+        let mut seqs = Vec::with_capacity(self.batch_size);
         for _ in 0..self.batch_size {
             match self._next()? {
                 Some(seq) => seqs.push(seq),
@@ -448,6 +555,33 @@ impl<R: Read + Send> Reader for BufferFastaReader<R> {
         }
 
         Ok(if seqs.is_empty() { None } else { Some(seqs) })
+    }
+
+    fn supports_raw_chunks(&self) -> bool {
+        self.pending_header.is_empty()
+    }
+
+    fn next_raw_chunk(&mut self) -> Result<Option<RawChunk>> {
+        self.next_raw_chunk_with_buf(Vec::new(), Vec::new())
+    }
+
+    fn next_raw_chunk_with_buf(
+        &mut self,
+        buf1: Vec<u8>,
+        _buf2: Vec<u8>,
+    ) -> Result<Option<RawChunk>> {
+        match read_fasta_raw_chunk(&mut self.reader, FASTA_RAW_CHUNK_BYTES, buf1)? {
+            Some((data, count)) => {
+                let start_reads_index = self.reads_index;
+                self.reads_index += count;
+                Ok(Some(RawChunk::Fasta {
+                    data,
+                    file_index: self.file_index,
+                    start_reads_index,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 }
 

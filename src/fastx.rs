@@ -56,6 +56,22 @@ impl<R: Reader> Reader for FastxReader<R> {
     fn next(&mut self) -> Result<Option<Vec<Base<Vec<u8>>>>> {
         self.inner.next()
     }
+
+    fn supports_raw_chunks(&self) -> bool {
+        self.inner.supports_raw_chunks()
+    }
+
+    fn next_raw_chunk(&mut self) -> Result<Option<crate::reader::RawChunk>> {
+        self.inner.next_raw_chunk()
+    }
+
+    fn next_raw_chunk_with_buf(
+        &mut self,
+        buf1: Vec<u8>,
+        buf2: Vec<u8>,
+    ) -> Result<Option<crate::reader::RawChunk>> {
+        self.inner.next_raw_chunk_with_buf(buf1, buf2)
+    }
 }
 
 impl FastxReader<Box<dyn Reader + Send>> {
